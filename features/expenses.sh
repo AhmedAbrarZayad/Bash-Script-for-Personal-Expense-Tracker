@@ -69,10 +69,8 @@ add_expense() {
 
     if [[ $? -eq 0 ]]; then
         success "Expense of $amount added successfully!"
-        # Show budget warning if premium
-        if [[ "$CURRENT_USER_TYPE" == "premium" ]]; then
-            _check_expense_budget_warning "$category_id"
-        fi
+        # Show budget warning
+        _check_expense_budget_warning "$category_id"
     else
         error "Failed to add expense. Please try again."
     fi
@@ -86,6 +84,12 @@ _check_expense_budget_warning() {
     local cur_month=$(( 10#$(date +%m) ))
     local cur_year=$(date +%Y)
     local cur_month_str=$(date +%m)
+
+    local total_spent
+    total_spent=$(sqlite3 "$db" "SELECT COALESCE(ROUND(SUM(amount),2),0) FROM expenses
+        WHERE user_id = $CURRENT_USER_ID
+        AND strftime('%m', date) = '$cur_month_str'
+        AND strftime('%Y', date) = '$cur_year';")
 
     # Check category budget
     if [[ -n "$cat_id" ]]; then
@@ -117,17 +121,28 @@ _check_expense_budget_warning() {
         WHERE user_id = $CURRENT_USER_ID AND category_id IS NULL
         AND month = $cur_month AND year = $cur_year LIMIT 1;")
     if [[ -n "$overall_budget" && "$overall_budget" != "0" ]]; then
-        local total_spent
-        total_spent=$(sqlite3 "$db" "SELECT COALESCE(ROUND(SUM(amount),2),0) FROM expenses
-            WHERE user_id = $CURRENT_USER_ID
-            AND strftime('%m', date) = '$cur_month_str'
-            AND strftime('%Y', date) = '$cur_year';")
         local pct
         pct=$(echo "scale=1; $total_spent * 100 / $overall_budget" | bc 2>/dev/null)
         if (( $(echo "$pct >= 100" | bc -l 2>/dev/null || echo 0) )); then
             error "  BUDGET ALERT: Over overall monthly budget! Spent $total_spent / $overall_budget"
         elif (( $(echo "$pct >= 85" | bc -l 2>/dev/null || echo 0) )); then
             info "  BUDGET WARNING: At ${pct}% of overall monthly budget ($total_spent / $overall_budget)"
+        fi
+    fi
+
+    # Check income
+    local total_income
+    total_income=$(sqlite3 "$db" "SELECT COALESCE(ROUND(SUM(amount),2),0) FROM income
+        WHERE user_id = $CURRENT_USER_ID
+        AND strftime('%m', date) = '$cur_month_str'
+        AND strftime('%Y', date) = '$cur_year';")
+    if [[ -n "$total_income" && "$total_income" != "0" ]]; then
+        local pct_income
+        pct_income=$(echo "scale=1; $total_spent * 100 / $total_income" | bc 2>/dev/null)
+        if (( $(echo "$pct_income >= 100" | bc -l 2>/dev/null || echo 0) )); then
+            error "  INCOME ALERT: Expenses exceed monthly income! Spent $total_spent / $total_income"
+        elif (( $(echo "$pct_income >= 85" | bc -l 2>/dev/null || echo 0) )); then
+            info "  INCOME WARNING: At ${pct_income}% of monthly income ($total_spent / $total_income)"
         fi
     fi
 }
@@ -216,6 +231,31 @@ view_expenses() {
     printf "%s\n" "--------------------------------------------------------------------------------"
     printf "%-34s %10.2f\n" "Total:" "$total"
     echo ""
+
+    if gum confirm "Edit or delete an expense?"; then
+        action=$(gum choose "Edit" "Delete" "Cancel")
+        case "$action" in
+            "Edit")
+                read -rp "Enter expense ID to edit: " edit_id
+                if [[ "$edit_id" =~ ^[0-9]+$ ]]; then
+                    edit_expense "$edit_id"
+                fi
+                ;;
+            "Delete")
+                read -rp "Enter expense ID to delete: " del_id
+                if [[ "$del_id" =~ ^[0-9]+$ ]]; then
+                    exists=$(sqlite3 "$db" "SELECT COUNT(*) FROM expenses WHERE id = $del_id AND user_id = $CURRENT_USER_ID;")
+                    if [[ "$exists" -eq 1 ]]; then
+                        sqlite3 "$db" "DELETE FROM expenses WHERE id = $del_id AND user_id = $CURRENT_USER_ID;"
+                        success "Expense #$del_id deleted."
+                    else
+                        error "Expense not found."
+                    fi
+                fi
+                ;;
+        esac
+    fi
+
     read -rp "Press Enter to continue..."
 }
 
@@ -260,6 +300,85 @@ delete_expense() {
         success "Expense #$del_id deleted."
     else
         error "Expense not found."
+    fi
+
+    read -rp "Press Enter to continue..."
+}
+
+edit_expense() {
+    local expense_id="$1"
+
+    if [[ -z "$expense_id" ]]; then
+        error "Expense ID required."
+        return
+    fi
+
+    # Get current expense
+    local current
+    current=$(sqlite3 "$db" "SELECT e.date, e.amount, COALESCE(e.category_id,''), COALESCE(e.description,'') FROM expenses e WHERE e.id = $expense_id AND e.user_id = $CURRENT_USER_ID;")
+
+    if [[ -z "$current" ]]; then
+        error "Expense not found."
+        return
+    fi
+
+    IFS='|' read -r current_date current_amount current_cat_id current_desc <<< "$current"
+
+    clear
+    gum style --border rounded --padding "1 2" "Edit Expense #$expense_id"
+    echo ""
+
+    # Date
+    read -rp "Date [$current_date]: " expense_date
+    expense_date="${expense_date:-$current_date}"
+    expense_date=$(echo "$expense_date" | tr -d "'\"")
+
+    # Amount
+    read -rp "Amount [$current_amount]: " amount
+    amount="${amount:-$current_amount}"
+    if [[ ! "$amount" =~ ^[0-9]+(\.[0-9]{1,2})?$ ]]; then
+        error "Invalid amount."
+        return
+    fi
+
+    # Category
+    local cat_names=()
+    local cat_ids=()
+    while IFS='|' read -r id name; do
+        cat_ids+=("$id")
+        cat_names+=("$name")
+    done < <(get_user_categories)
+
+    # Find current category name
+    local current_cat_name="Uncategorized"
+    if [[ -n "$current_cat_id" ]]; then
+        current_cat_name=$(sqlite3 "$db" "SELECT name FROM categories WHERE id = $current_cat_id;")
+    fi
+
+    selected_cat=$(gum choose "${cat_names[@]}" --header "Current: $current_cat_name")
+
+    local category_id=""
+    for i in "${!cat_names[@]}"; do
+        if [[ "${cat_names[$i]}" == "$selected_cat" ]]; then
+            category_id="${cat_ids[$i]}"
+            break
+        fi
+    done
+
+    # Description
+    read -rp "Description [$current_desc]: " description
+    description="${description:-$current_desc}"
+    description=$(echo "$description" | tr -d "'\"")
+
+    # Update
+    sqlite3 "$db" "UPDATE expenses SET date = '$expense_date', amount = $amount, category_id = ${category_id:-NULL}, description = '$description' WHERE id = $expense_id AND user_id = $CURRENT_USER_ID;"
+
+    if [[ $? -eq 0 ]]; then
+        success "Expense #$expense_id updated successfully!"
+        # Show budget warning
+        _check_expense_budget_warning "$category_id"
+    else
+        error "Failed to update expense."
     fi
 
     read -rp "Press Enter to continue..."
